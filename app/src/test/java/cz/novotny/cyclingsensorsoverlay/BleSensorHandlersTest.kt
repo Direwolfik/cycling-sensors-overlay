@@ -1,5 +1,7 @@
 package cz.novotny.cyclingsensorsoverlay
 
+import cz.novotny.cyclingsensorsoverlay.data.ble.handler.GattCharSpec
+import cz.novotny.cyclingsensorsoverlay.data.ble.handler.GattServiceSpec
 import cz.novotny.cyclingsensorsoverlay.data.ble.handler.HeartRateSensorHandler
 import cz.novotny.cyclingsensorsoverlay.data.ble.handler.PowerSensorHandler
 import cz.novotny.cyclingsensorsoverlay.data.ble.handler.RadarSensorHandler
@@ -10,6 +12,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BleSensorHandlersTest {
@@ -107,6 +110,188 @@ class BleSensorHandlersTest {
             .split(" ").map { it.toInt(16).toByte() }.toByteArray()
         handler.onDataReceived(char, clearPacket)
         assertTrue(handler.dataStream.value?.threats?.isEmpty() == true)
+
+        handler.onDisconnected()
+    }
+
+    @Test
+    fun radarSensorHandler_coospoTr70_skipsBatteryAndRawWrites_sendsC8WakeupAfterTimeout() = runTest {
+        val handler = RadarSensorHandler(scope = this)
+        val batteryChar = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
+        val fd09 = UUID.fromString("0000fd09-0000-1000-8000-00805f9b34fb")
+        val fd0a = UUID.fromString("0000fd0a-0000-1000-8000-00805f9b34fb")
+        val fd29 = UUID.fromString("0000fd29-0000-1000-8000-00805f9b34fb")
+        val fd2a = UUID.fromString("0000fd2a-0000-1000-8000-00805f9b34fb")
+        val fdb1 = UUID.fromString("0000fdb1-0000-1000-8000-00805f9b34fb")
+        val fdb2 = UUID.fromString("0000fdb2-0000-1000-8000-00805f9b34fb")
+
+        val services = listOf(
+            GattServiceSpec(UUID.fromString("00001800-0000-1000-8000-00805f9b34fb"), emptyList()),
+            GattServiceSpec(UUID.fromString("00001801-0000-1000-8000-00805f9b34fb"), emptyList()),
+            GattServiceSpec(
+                UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb"),
+                listOf(GattCharSpec(batteryChar, isNotifyOrIndicate = true, isWritable = false))
+            ),
+            GattServiceSpec(UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb"), emptyList()),
+            GattServiceSpec(
+                UUID.fromString("0000fd00-0000-1000-8000-00805f9b34fb"),
+                listOf(
+                    GattCharSpec(fd09, isNotifyOrIndicate = true, isWritable = false),
+                    GattCharSpec(fd0a, isNotifyOrIndicate = false, isWritable = true),
+                    GattCharSpec(fd29, isNotifyOrIndicate = true, isWritable = false),
+                    GattCharSpec(fd2a, isNotifyOrIndicate = false, isWritable = true)
+                )
+            ),
+            GattServiceSpec(
+                UUID.fromString("0000fdb0-0000-1000-8000-00805f9b34fb"),
+                listOf(
+                    GattCharSpec(fdb1, isNotifyOrIndicate = true, isWritable = false),
+                    GattCharSpec(fdb2, isNotifyOrIndicate = false, isWritable = true)
+                )
+            )
+        )
+
+        val subscribed = mutableListOf<UUID>()
+        val writes = mutableListOf<Pair<UUID, String>>()
+
+        handler.setupGattSpecs(
+            services = services,
+            primaryCharUuid = fdb1,
+            onSubscribe = { subscribed.add(it) },
+            onWrite = { uuid, bytes ->
+                writes.add(uuid to bytes.joinToString(" ") { "%02X".format(it) })
+            }
+        )
+
+        assertEquals(listOf(fdb1, fd09, fd29), subscribed)
+        assertFalse(batteryChar in subscribed)
+        assertTrue("No raw writes should be sent immediately", writes.isEmpty())
+
+        testScheduler.advanceTimeBy(1600L)
+        assertEquals(2, writes.size)
+        assertEquals(fdb2 to "C8 04 03 CF", writes[0])
+        assertEquals(fdb2 to "C8 05 02 01 D0", writes[1])
+
+        handler.onDisconnected()
+    }
+
+    @Test
+    fun radarSensorHandler_coospoTr70_cancelsWakeupWhenPacketArrives() = runTest {
+        val handler = RadarSensorHandler(scope = this)
+        val fdb1 = UUID.fromString("0000fdb1-0000-1000-8000-00805f9b34fb")
+        val fdb2 = UUID.fromString("0000fdb2-0000-1000-8000-00805f9b34fb")
+
+        val services = listOf(
+            GattServiceSpec(
+                UUID.fromString("0000fdb0-0000-1000-8000-00805f9b34fb"),
+                listOf(
+                    GattCharSpec(fdb1, isNotifyOrIndicate = true, isWritable = false),
+                    GattCharSpec(fdb2, isNotifyOrIndicate = false, isWritable = true)
+                )
+            )
+        )
+
+        val writes = mutableListOf<Pair<UUID, String>>()
+        handler.setupGattSpecs(
+            services = services,
+            primaryCharUuid = fdb1,
+            onSubscribe = {},
+            onWrite = { uuid, bytes ->
+                writes.add(uuid to bytes.joinToString(" ") { "%02X".format(it) })
+            }
+        )
+
+        testScheduler.advanceTimeBy(500L)
+        val clearPacket = "C8 12 24 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FE"
+            .split(" ").map { it.toInt(16).toByte() }.toByteArray()
+        handler.onDataReceived(mockChar(), clearPacket)
+
+        testScheduler.advanceTimeBy(2000L)
+        assertTrue("Wakeup frames must not be sent after a packet arrives", writes.isEmpty())
+
+        handler.onDisconnected()
+    }
+
+    @Test
+    fun radarSensorHandler_ignoresPowerAndDfuServices() = runTest {
+        val handler = RadarSensorHandler(scope = this)
+        val powerMeas = UUID.fromString("00002a63-0000-1000-8000-00805f9b34fb")
+        val powerCtrl = UUID.fromString("00002a66-0000-1000-8000-00805f9b34fb")
+        val dfuChar = UUID.fromString("8ec90003-f315-4f60-9fb8-838830daea50")
+        val nusTx = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
+        val nusRx = UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e")
+
+        val services = listOf(
+            GattServiceSpec(
+                UUID.fromString("00001818-0000-1000-8000-00805f9b34fb"),
+                listOf(
+                    GattCharSpec(powerMeas, isNotifyOrIndicate = true, isWritable = false),
+                    GattCharSpec(powerCtrl, isNotifyOrIndicate = false, isWritable = true)
+                )
+            ),
+            GattServiceSpec(
+                UUID.fromString("0000fe59-0000-1000-8000-00805f9b34fb"),
+                listOf(GattCharSpec(dfuChar, isNotifyOrIndicate = true, isWritable = true))
+            ),
+            GattServiceSpec(
+                UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e"),
+                listOf(
+                    GattCharSpec(nusTx, isNotifyOrIndicate = true, isWritable = false),
+                    GattCharSpec(nusRx, isNotifyOrIndicate = false, isWritable = true)
+                )
+            )
+        )
+
+        val subscribed = mutableListOf<UUID>()
+        val writes = mutableListOf<Pair<UUID, String>>()
+
+        handler.setupGattSpecs(
+            services = services,
+            primaryCharUuid = nusTx,
+            onSubscribe = { subscribed.add(it) },
+            onWrite = { uuid, bytes ->
+                writes.add(uuid to bytes.joinToString(" ") { "%02X".format(it) })
+            }
+        )
+
+        assertEquals(listOf(nusTx), subscribed)
+        assertFalse(powerMeas in subscribed)
+        assertFalse(dfuChar in subscribed)
+        assertTrue(writes.isEmpty())
+
+        handler.onDisconnected()
+    }
+
+    @Test
+    fun radarSensorHandler_garminVaria_sendsOnlyEnableCommand() = runTest {
+        val handler = RadarSensorHandler(scope = this)
+        val variaData = UUID.fromString("6a4e3203-667b-11e3-949a-0800200c9a66")
+        val variaCtrl = UUID.fromString("6a4e3202-667b-11e3-949a-0800200c9a66")
+
+        val services = listOf(
+            GattServiceSpec(
+                UUID.fromString("6a4e3200-667b-11e3-949a-0800200c9a66"),
+                listOf(
+                    GattCharSpec(variaData, isNotifyOrIndicate = true, isWritable = false),
+                    GattCharSpec(variaCtrl, isNotifyOrIndicate = false, isWritable = true)
+                )
+            )
+        )
+
+        val subscribed = mutableListOf<UUID>()
+        val writes = mutableListOf<Pair<UUID, String>>()
+
+        handler.setupGattSpecs(
+            services = services,
+            primaryCharUuid = variaData,
+            onSubscribe = { subscribed.add(it) },
+            onWrite = { uuid, bytes ->
+                writes.add(uuid to bytes.joinToString(" ") { "%02X".format(it) })
+            }
+        )
+
+        assertEquals(listOf(variaData), subscribed)
+        assertEquals(listOf(variaCtrl to "01 01"), writes)
 
         handler.onDisconnected()
     }

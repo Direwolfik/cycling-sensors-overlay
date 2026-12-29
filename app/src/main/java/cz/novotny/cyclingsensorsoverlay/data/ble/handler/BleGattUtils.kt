@@ -44,4 +44,14 @@ object BleGattUtils {
                s.startsWith("0000fe59") ||
                s.startsWith("8ec9")
     }
+
+    /**
+     * Returns true if the service belongs to another non-radar cycling sensor profile
+     * (Cycling Power 0x1818 or Heart Rate 0x180D).
+     */
+    fun isOtherSensorService(serviceUuid: UUID): Boolean {
+        val s = serviceUuid.toString().lowercase(Locale.ROOT)
+        return s.startsWith("00001818") ||
+               s.startsWith("0000180d")
+    }
 }

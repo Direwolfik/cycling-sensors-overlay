@@ -98,8 +98,9 @@ class ScannerViewModel(
                 }
                 if (_uiState.value.permissionsState.hasBluetoothPermission) {
                     slots.forEach { (type, slot) ->
-                        val isDisconnected = connections[type] == ConnectionState.DISCONNECTED
-                        if (!slot.macAddress.isNullOrBlank() && slot.autoConnect && isDisconnected) {
+                        val state = connections[type]
+                        val needsConnect = state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR
+                        if (!slot.macAddress.isNullOrBlank() && slot.autoConnect && needsConnect) {
                             if (initialAutoConnectedSlots.add(type)) {
                                 connectSensorUseCase(slot)
                             }
@@ -131,8 +132,9 @@ class ScannerViewModel(
         if (!currentState.permissionsState.hasBluetoothPermission) return
 
         currentState.assignedSlots.forEach { (type, slot) ->
-            val isDisconnected = currentState.connectionStates[type] == ConnectionState.DISCONNECTED
-            if (!slot.macAddress.isNullOrBlank() && slot.autoConnect && isDisconnected) {
+            val state = currentState.connectionStates[type]
+            val needsConnect = state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR
+            if (!slot.macAddress.isNullOrBlank() && slot.autoConnect && needsConnect) {
                 initialAutoConnectedSlots.add(type)
                 connectSensorUseCase(slot)
             }
@@ -247,6 +249,7 @@ class ScannerViewModel(
      * @param sensorType Target slot classification.
      */
     fun assignDeviceToSlot(device: DiscoveredDevice, sensorType: SensorType) {
+        stopScan()
         val newSlot = SensorSlot(
             slotId = "${sensorType.name.lowercase()}_slot",
             sensorType = sensorType,

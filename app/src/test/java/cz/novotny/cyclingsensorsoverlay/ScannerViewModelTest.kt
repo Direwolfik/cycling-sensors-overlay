@@ -125,9 +125,14 @@ class ScannerViewModelTest {
         advanceUntilIdle()
 
         val device = DiscoveredDevice("Tickr HR", "99:88:77:66:55:44", -70, SensorType.HEART_RATE)
+        viewModel.startScan()
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.isScanning)
+
         viewModel.assignDeviceToSlot(device, SensorType.HEART_RATE)
         advanceUntilIdle()
 
+        assertFalse(viewModel.uiState.value.isScanning)
         val hrSlot = viewModel.uiState.value.assignedSlots[SensorType.HEART_RATE]
         assertEquals("Tickr HR", hrSlot?.name)
         assertEquals("99:88:77:66:55:44", hrSlot?.macAddress)
@@ -156,12 +161,14 @@ class ScannerViewModelTest {
         val hrDeviceByName = DiscoveredDevice("Wahoo TICKR", "33:44", -65)
         val radarDeviceByName = DiscoveredDevice("Garmin Varia RTL515", "55:66", -70)
         val coospoRadarByUuid = DiscoveredDevice(null, "D5:9C:64:5E:46:9C", -62, serviceUuids = listOf("0000fdb0-0000-1000-8000-00805f9b34fb"))
+        val coospoTr70ByName = DiscoveredDevice("Coospo TR70", "D5:9C:64:5E:46:9C", -62)
 
         assertTrue(powerDeviceByUuid.isPowerMatch())
         assertTrue(powerDeviceByName.isPowerMatch())
         assertTrue(hrDeviceByName.isHeartRateMatch())
         assertTrue(radarDeviceByName.isRadarMatch())
         assertTrue(coospoRadarByUuid.isRadarMatch())
+        assertEquals(SensorType.RADAR, coospoTr70ByName.inferredType)
     }
 
     @Test

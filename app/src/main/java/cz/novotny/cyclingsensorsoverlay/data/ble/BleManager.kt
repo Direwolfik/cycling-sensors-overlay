@@ -75,6 +75,8 @@ class BleManager(
 
     private val activeGatts = ConcurrentHashMap<SensorType, BluetoothGatt>()
     private val activeSlots = ConcurrentHashMap<SensorType, SensorSlot>()
+    private val reconnectJobs = ConcurrentHashMap<SensorType, Job>()
+    private val reconnectAttempts = ConcurrentHashMap<SensorType, Int>()
     private val discoveredMap = ConcurrentHashMap<String, DiscoveredDevice>()
 
     private var leScanner: BluetoothLeScanner? = null
@@ -232,6 +234,7 @@ class BleManager(
         }
 
         disconnectSlot(slot.sensorType)
+        reconnectJobs.remove(slot.sensorType)?.cancel()
 
         activeSlots[slot.sensorType] = slot
         updateConnectionState(slot.sensorType, ConnectionState.CONNECTING)
@@ -253,10 +256,16 @@ class BleManager(
             } else {
                 AppLogger.e(TAG, "connectGatt returned null for $mac")
                 updateConnectionState(slot.sensorType, ConnectionState.ERROR)
+                if (slot.autoConnect) {
+                    scheduleAutoReconnect(slot.sensorType, slot)
+                }
             }
         } catch (e: Exception) {
             AppLogger.e(TAG, "Failed to connect to device $mac", e)
             updateConnectionState(slot.sensorType, ConnectionState.ERROR)
+            if (slot.autoConnect) {
+                scheduleAutoReconnect(slot.sensorType, slot)
+            }
         }
     }
 
@@ -364,15 +373,23 @@ class BleManager(
                 val characteristic = next.characteristic
                 val value = next.value
                 val hex = value.joinToString(" ") { "%02X".format(it) }
+                val props = characteristic.properties
+                val writeType = if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 &&
+                    (props and BluetoothGattCharacteristic.PROPERTY_WRITE) == 0
+                ) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                }
                 val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     gatt.writeCharacteristic(
                         characteristic,
                         value,
-                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        writeType
                     )
                 } else {
                     @Suppress("DEPRECATION")
-                    characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    characteristic.writeType = writeType
                     @Suppress("DEPRECATION")
                     characteristic.value = value
                     @Suppress("DEPRECATION")
@@ -405,7 +422,12 @@ class BleManager(
      */
     fun disconnectSlot(sensorType: SensorType) {
         AppLogger.i(TAG, "Disconnecting slot $sensorType")
+        reconnectJobs.remove(sensorType)?.cancel()
+        reconnectAttempts.remove(sensorType)
         handlers[sensorType]?.onDisconnected()
+        if (sensorType == SensorType.RADAR) {
+            lastLoggedRadarHex = null
+        }
 
         val gatt = activeGatts.remove(sensorType)
         activeSlots.remove(sensorType)
@@ -422,6 +444,32 @@ class BleManager(
         updateConnectionState(sensorType, ConnectionState.DISCONNECTED)
     }
 
+    private fun scheduleAutoReconnect(sensorType: SensorType, slot: SensorSlot) {
+        reconnectJobs.remove(sensorType)?.cancel()
+        val attempt = reconnectAttempts.compute(sensorType) { _, v -> (v ?: 0) + 1 } ?: 1
+        val delayMs = when (attempt) {
+            1 -> 3_000L
+            2 -> 5_000L
+            3 -> 10_000L
+            else -> 15_000L
+        }
+        reconnectJobs[sensorType] = scope.launch {
+            delay(delayMs)
+            val currentState = _connectionStates.value[sensorType]
+            if (activeSlots[sensorType]?.macAddress == slot.macAddress &&
+                (currentState == ConnectionState.DISCONNECTED || currentState == ConnectionState.ERROR)
+            ) {
+                if (attempt <= 3 || attempt % 10 == 0) {
+                    AppLogger.i(
+                        TAG,
+                        "Auto-reconnecting $sensorType to MAC ${slot.macAddress} (attempt=$attempt, delay=${delayMs}ms)"
+                    )
+                }
+                connectSlot(slot)
+            }
+        }
+    }
+
     private fun createGattCallback(sensorType: SensorType): BluetoothGattCallback =
         BluetoothGattCallbackImpl(sensorType)
 
@@ -430,6 +478,10 @@ class BleManager(
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    if (activeGatts[sensorType] !== gatt) {
+                        return
+                    }
+                    reconnectJobs.remove(sensorType)?.cancel()
                     AppLogger.i(
                         TAG,
                         "GATT Connected to $sensorType (status=$status). Discovering services..."
@@ -447,50 +499,65 @@ class BleManager(
                 }
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    AppLogger.w(TAG, "GATT Disconnected from $sensorType (status=$status)")
+                    if (activeGatts[sensorType] !== gatt) {
+                        gattWriteWatchdogJobs.remove(gatt)?.cancel()
+                        pendingGattWrites.remove(gatt)
+                        runCatching { gatt.close() }
+                        return
+                    }
+
+                    val nextAttempt = (reconnectAttempts[sensorType] ?: 0) + 1
+                    val shouldLog = status != 147 || nextAttempt <= 3 || nextAttempt % 10 == 0
+                    if (shouldLog) {
+                        AppLogger.w(
+                            TAG,
+                            "GATT Disconnected from $sensorType (status=$status, attempt=$nextAttempt)"
+                        )
+                        AppLogger.logEvent("ble_gatt_disconnected") {
+                            putString("sensor_type", sensorType.name)
+                            putInt("status", status)
+                        }
+                    }
                     AppLogger.setCustomKey(
                         "${sensorType.name.lowercase()}_connection_state",
                         "DISCONNECTED"
                     )
-                    AppLogger.logEvent("ble_gatt_disconnected") {
-                        putString("sensor_type", sensorType.name)
-                        putInt("status", status)
-                    }
 
                     gattWriteWatchdogJobs.remove(gatt)?.cancel()
                     pendingGattWrites.remove(gatt)
-                    gatt.close()
-                    activeGatts.remove(sensorType)
+                    runCatching { gatt.close() }
+                    activeGatts.remove(sensorType, gatt)
+                    if (sensorType == SensorType.RADAR) {
+                        lastLoggedRadarHex = null
+                    }
                     handlers[sensorType]?.onDisconnected()
                     updateConnectionState(sensorType, ConnectionState.DISCONNECTED)
 
                     val slot = activeSlots[sensorType]
                     if (slot?.autoConnect == true) {
-                        scope.launch {
-                            delay(3000L)
-                            if (activeSlots[sensorType]?.macAddress == slot.macAddress &&
-                                _connectionStates.value[sensorType] == ConnectionState.DISCONNECTED
-                            ) {
-                                AppLogger.i(
-                                    TAG,
-                                    "Auto-reconnecting $sensorType to MAC ${slot.macAddress}"
-                                )
-                                connectSlot(slot)
-                            }
-                        }
+                        scheduleAutoReconnect(sensorType, slot)
                     }
                 }
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (activeGatts[sensorType] !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 AppLogger.e(TAG, "Service discovery failed with status $status for $sensorType")
                 AppLogger.setCustomKey(
                     "${sensorType.name.lowercase()}_service_discovery_status",
                     status
                 )
+                gattWriteWatchdogJobs.remove(gatt)?.cancel()
+                pendingGattWrites.remove(gatt)
+                runCatching { gatt.close() }
+                activeGatts.remove(sensorType, gatt)
                 updateConnectionState(sensorType, ConnectionState.ERROR)
+                val slot = activeSlots[sensorType]
+                if (slot?.autoConnect == true) {
+                    scheduleAutoReconnect(sensorType, slot)
+                }
                 return
             }
 
@@ -516,10 +583,15 @@ class BleManager(
                     "Required service/characteristic not found for $sensorType in GATT services"
                 )
                 AppLogger.setCustomKey("${sensorType.name.lowercase()}_char_found", false)
+                gattWriteWatchdogJobs.remove(gatt)?.cancel()
+                pendingGattWrites.remove(gatt)
+                runCatching { gatt.close() }
+                activeGatts.remove(sensorType, gatt)
                 updateConnectionState(sensorType, ConnectionState.ERROR)
                 return
             }
 
+            reconnectAttempts.remove(sensorType)
             AppLogger.i(
                 TAG,
                 "Selected primary characteristic ${characteristic.uuid} for $sensorType"
@@ -540,12 +612,14 @@ class BleManager(
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
+            if (activeGatts[sensorType] !== gatt) return
             val success = (status == BluetoothGatt.GATT_SUCCESS)
             AppLogger.d(
                 TAG,
                 "onDescriptorWrite SUCCESS=$success (status=$status) for char ${descriptor.characteristic?.uuid}"
             )
-            AppLogger.logEvent("radar_cccd_write_result") {
+            AppLogger.logEvent("ble_cccd_write_result") {
+                putString("sensor_type", sensorType.name)
                 putString("char_uuid", descriptor.characteristic?.uuid.toString())
                 putInt("status", status)
                 putBoolean("success", success)
@@ -562,6 +636,7 @@ class BleManager(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (activeGatts[sensorType] !== gatt) return
             val success = (status == BluetoothGatt.GATT_SUCCESS)
             AppLogger.d(
                 TAG,
@@ -584,6 +659,7 @@ class BleManager(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
+            if (activeGatts[sensorType] !== gatt) return
             @Suppress("DEPRECATION")
             val value = characteristic.value ?: return
             if (sensorType == SensorType.RADAR) {
@@ -604,6 +680,7 @@ class BleManager(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
+            if (activeGatts[sensorType] !== gatt) return
             if (sensorType == SensorType.RADAR) {
                 val hexString = value.joinToString(" ") { "%02X".format(it) }
                 if (hexString != lastLoggedRadarHex) {

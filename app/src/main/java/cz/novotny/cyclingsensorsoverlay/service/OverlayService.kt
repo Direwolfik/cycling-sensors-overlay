@@ -42,6 +42,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,10 +124,20 @@ class OverlayService : Service(), KoinComponent {
             serviceScope.launch {
                 val slots = getAssignedSlotsUseCase().firstOrNull() ?: return@launch
                 val connectionStates = bleRepository.connectionStateStream.value
+                val slotSummary = slots.entries.joinToString(", ") { (type, slot) ->
+                    "${type.name}=${slot.macAddress ?: "NONE"}(auto=${slot.autoConnect},state=${connectionStates[type]})"
+                }
+                AppLogger.i("OverlayService", "Auto-connecting saved slots: $slotSummary")
+                var connectedAny = false
                 slots.forEach { (type, slot) ->
-                    val isDisconnected = connectionStates[type] == ConnectionState.DISCONNECTED
-                    if (!slot.macAddress.isNullOrBlank() && slot.autoConnect && isDisconnected) {
+                    val state = connectionStates[type]
+                    val needsConnect = state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR
+                    if (!slot.macAddress.isNullOrBlank() && slot.autoConnect && needsConnect) {
+                        if (connectedAny) {
+                            delay(250L)
+                        }
                         bleRepository.connectSlot(slot)
+                        connectedAny = true
                     }
                 }
             }

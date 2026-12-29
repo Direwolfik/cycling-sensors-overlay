@@ -77,8 +77,8 @@ data class DiscoveredDevice(
         get() = when {
             detectedType != null -> detectedType
             isPowerMatch() -> SensorType.POWER
-            isHeartRateMatch() -> SensorType.HEART_RATE
             isRadarMatch() -> SensorType.RADAR
+            isHeartRateMatch() -> SensorType.HEART_RATE
             else -> null
         }
 

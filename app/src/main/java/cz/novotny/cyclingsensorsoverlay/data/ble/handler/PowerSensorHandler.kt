@@ -9,6 +9,7 @@ import cz.novotny.cyclingsensorsoverlay.data.ble.handler.BleGattUtils.uuidMatche
 import cz.novotny.cyclingsensorsoverlay.data.ble.parser.CyclingPowerParser
 import cz.novotny.cyclingsensorsoverlay.domain.model.PowerData
 import cz.novotny.cyclingsensorsoverlay.domain.model.SensorType
+import cz.novotny.cyclingsensorsoverlay.util.AppLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +26,8 @@ class PowerSensorHandler(
 
     private val _dataStream = MutableStateFlow<PowerData?>(null)
     override val dataStream: StateFlow<PowerData?> = _dataStream.asStateFlow()
+
+    private var hasLoggedFirstPacket = false
 
     override fun findCharacteristic(services: List<BluetoothGattService>): BluetoothGattCharacteristic? {
         val standardService = services.firstOrNull { uuidMatches(it.uuid, "1818") }
@@ -65,12 +68,26 @@ class PowerSensorHandler(
 
     override fun onDataReceived(characteristic: BluetoothGattCharacteristic, data: ByteArray) {
         parser.parse(data)?.let { parsed ->
+            if (!hasLoggedFirstPacket) {
+                hasLoggedFirstPacket = true
+                AppLogger.i(TAG, "First Power packet received! Power=${parsed.instantaneousPower}W, Cadence=${parsed.cadence}")
+                AppLogger.logEvent("power_first_packet_received") {
+                    putInt("power_w", parsed.instantaneousPower)
+                    parsed.cadence?.let { putInt("cadence_rpm", it) }
+                }
+            }
             _dataStream.value = parsed
         }
     }
 
     override fun onDisconnected() {
+        hasLoggedFirstPacket = false
         parser.reset()
         _dataStream.value = null
+        AppLogger.d(TAG, "PowerSensorHandler reset on disconnect")
+    }
+
+    companion object {
+        private const val TAG = "PowerSensorHandler"
     }
 }

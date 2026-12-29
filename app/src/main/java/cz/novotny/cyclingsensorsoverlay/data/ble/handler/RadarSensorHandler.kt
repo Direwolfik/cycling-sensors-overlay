@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattService
 import cz.novotny.cyclingsensorsoverlay.data.ble.handler.BleGattUtils.isGenericService
 import cz.novotny.cyclingsensorsoverlay.data.ble.handler.BleGattUtils.isNotifyOrIndicate
+import cz.novotny.cyclingsensorsoverlay.data.ble.handler.BleGattUtils.isOtherSensorService
 import cz.novotny.cyclingsensorsoverlay.data.ble.handler.BleGattUtils.isSystemOrDfuService
 import cz.novotny.cyclingsensorsoverlay.data.ble.handler.BleGattUtils.isWritable
 import cz.novotny.cyclingsensorsoverlay.data.ble.handler.BleGattUtils.uuidMatches
@@ -18,6 +19,18 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
+
+internal data class GattCharSpec(
+    val uuid: UUID,
+    val isNotifyOrIndicate: Boolean,
+    val isWritable: Boolean
+)
+
+internal data class GattServiceSpec(
+    val uuid: UUID,
+    val characteristics: List<GattCharSpec>
+)
 
 /**
  * Sensor handler for Cycling Rear Radars (GATT Service 0x183C, Garmin Varia 0x6A4E3200, and vendor custom protocols).
@@ -39,6 +52,7 @@ class RadarSensorHandler(
 
     private var simulationJob: Job? = null
     private var radarWatchdogJob: Job? = null
+    private var fallbackWakeupJob: Job? = null
     private var radarWatchdogTimeoutCount = 0
     private var hasLoggedFirstRadarPacket = false
 
@@ -159,9 +173,9 @@ class RadarSensorHandler(
             if (char != null) return char
         }
 
-        // 6. Fallback non-system/non-DFU notify characteristic
+        // 6. Fallback non-system/non-DFU/non-other-sensor notify characteristic
         for (service in services) {
-            if (isSystemOrDfuService(service.uuid)) continue
+            if (isSystemOrDfuService(service.uuid) || isOtherSensorService(service.uuid)) continue
             val char = service.characteristics.firstOrNull { isNotifyOrIndicate(it) }
             if (char != null) return char
         }
@@ -186,40 +200,105 @@ class RadarSensorHandler(
         primaryChar: BluetoothGattCharacteristic,
         gattHelper: GattOperationHelper
     ) {
+        val charsByUuid = mutableMapOf<UUID, BluetoothGattCharacteristic>()
+        charsByUuid[primaryChar.uuid] = primaryChar
+        val serviceSpecs = gatt.services.map { service ->
+            val charSpecs = service.characteristics.map { c ->
+                charsByUuid[c.uuid] = c
+                GattCharSpec(
+                    uuid = c.uuid,
+                    isNotifyOrIndicate = isNotifyOrIndicate(c),
+                    isWritable = isWritable(c)
+                )
+            }
+            GattServiceSpec(uuid = service.uuid, characteristics = charSpecs)
+        }
+
+        setupGattSpecs(
+            services = serviceSpecs,
+            primaryCharUuid = primaryChar.uuid,
+            onSubscribe = { uuid ->
+                val char = charsByUuid[uuid] ?: return@setupGattSpecs
+                val setOk = gattHelper.setNotification(gatt, char, true)
+                if (uuid == primaryChar.uuid) {
+                    AppLogger.i(TAG, "Radar setNotification on primary char $uuid -> $setOk")
+                } else {
+                    AppLogger.d(TAG, "Radar secondary setNotification on $uuid -> $setOk")
+                }
+                gattHelper.queueCccdWrite(gatt, char)
+            },
+            onWrite = { uuid, value ->
+                val char = charsByUuid[uuid] ?: return@setupGattSpecs
+                gattHelper.queueCharacteristicWrite(gatt, char, value)
+            }
+        )
+    }
+
+    internal fun setupGattSpecs(
+        services: List<GattServiceSpec>,
+        primaryCharUuid: UUID,
+        onSubscribe: (UUID) -> Unit,
+        onWrite: (UUID, ByteArray) -> Unit
+    ) {
         val notifyChars = mutableListOf<String>()
         val writeChars = mutableListOf<String>()
+        val coospoControlChars = mutableListOf<UUID>()
 
-        // 1. Subscribe to all notify/indicate characteristics across non-generic services (e.g. 0xFD00 and 0xFDB0)
-        for (service in gatt.services) {
-            if (isGenericService(service.uuid)) continue
+        // 1. Subscribe to primary radar characteristic first
+        notifyChars.add(primaryCharUuid.toString())
+        onSubscribe(primaryCharUuid)
+
+        // 2. Subscribe to secondary notify/indicate characteristics in non-system/non-DFU/non-other-sensor services
+        for (service in services) {
+            if (isSystemOrDfuService(service.uuid) || isOtherSensorService(service.uuid)) continue
             for (c in service.characteristics) {
-                if (isNotifyOrIndicate(c)) {
-                    val setOk = gattHelper.setNotification(gatt, c, true)
-                    AppLogger.d(TAG, "Radar setNotification on ${c.uuid} -> $setOk")
+                if (c.uuid != primaryCharUuid && c.isNotifyOrIndicate) {
                     notifyChars.add(c.uuid.toString())
-                    gattHelper.queueCccdWrite(gatt, c)
+                    onSubscribe(c.uuid)
                 }
             }
         }
 
-        // Ensure primaryChar is subscribed even if it wasn't encountered above
-        if (primaryChar.uuid.toString() !in notifyChars) {
-            val setOk = gattHelper.setNotification(gatt, primaryChar, true)
-            AppLogger.i(TAG, "Radar setNotification on primary char ${primaryChar.uuid} -> $setOk")
-            notifyChars.add(primaryChar.uuid.toString())
-            gattHelper.queueCccdWrite(gatt, primaryChar)
+        // 3. Handle vendor control characteristics selectively without corrupting Coospo/DFU/Power state
+        for (service in services) {
+            if (isSystemOrDfuService(service.uuid) || isOtherSensorService(service.uuid)) continue
+            for (c in service.characteristics) {
+                if (!c.isWritable) continue
+                writeChars.add(c.uuid.toString())
+                when {
+                    // Explicit Garmin Varia Control characteristic: send [0x01, 0x01] enable only (never [0x00])
+                    uuidMatches(c.uuid, "6a4e3202") || uuidMatches(c.uuid, "6a4e3201") -> {
+                        AppLogger.i(TAG, "Sending Garmin Varia activation [0x01, 0x01] to ${c.uuid}")
+                        onWrite(c.uuid, byteArrayOf(0x01, 0x01))
+                    }
+                    // Coospo TR70 write control characteristic (0xFDB2): only send valid 0xC8 frames if silent
+                    uuidMatches(c.uuid, "fdb2") -> {
+                        coospoControlChars.add(c.uuid)
+                    }
+                }
+            }
         }
 
-        // 2. Send radar wake-up / activation sequences to writable characteristics across non-generic services
-        for (service in gatt.services) {
-            if (isGenericService(service.uuid)) continue
-            for (c in service.characteristics) {
-                if (isWritable(c)) {
-                    writeChars.add(c.uuid.toString())
-                    // 1. Garmin Varia / Coospo / Magene Radar Enable command: [0x01, 0x01]
-                    gattHelper.queueCharacteristicWrite(gatt, c, byteArrayOf(0x01, 0x01))
-                    // 2. Fallback 1-byte trigger command: [0x00]
-                    gattHelper.queueCharacteristicWrite(gatt, c, byteArrayOf(0x00))
+        // If Coospo control characteristics are present and no radar packet arrives within 1.5s,
+        // send valid 0xC8-framed Coospo status/wake-up query frames with sum-mod-256 checksums.
+        fallbackWakeupJob?.cancel()
+        if (coospoControlChars.isNotEmpty()) {
+            fallbackWakeupJob = scope.launch {
+                delay(1500L)
+                if (!hasLoggedFirstRadarPacket) {
+                    for (uuid in coospoControlChars) {
+                        AppLogger.i(TAG, "No Coospo packet after 1.5s; sending 0xC8 query frame to $uuid")
+                        // [0xC8, len=0x04, cmd=0x03 (status query), checksum=0xCF]
+                        onWrite(
+                            uuid,
+                            byteArrayOf(0xC8.toByte(), 0x04, 0x03, 0xCF.toByte())
+                        )
+                        // [0xC8, len=0x05, cmd=0x02 (radar stream enable), 0x01, checksum=0xD0]
+                        onWrite(
+                            uuid,
+                            byteArrayOf(0xC8.toByte(), 0x05, 0x02, 0x01, 0xD0.toByte())
+                        )
+                    }
                 }
             }
         }
@@ -239,6 +318,8 @@ class RadarSensorHandler(
 
         if (!hasLoggedFirstRadarPacket) {
             hasLoggedFirstRadarPacket = true
+            fallbackWakeupJob?.cancel()
+            fallbackWakeupJob = null
             val hexString = data.joinToString(" ") { "%02X".format(it) }
             AppLogger.i(TAG, "First Radar packet received! Hex: [$hexString]")
             AppLogger.logEvent("radar_first_packet_received") {
@@ -273,6 +354,8 @@ class RadarSensorHandler(
 
     override fun onDisconnected() {
         radarWatchdogJob?.cancel()
+        fallbackWakeupJob?.cancel()
+        fallbackWakeupJob = null
         simulationJob?.cancel()
         _dataStream.value = null
         hasLoggedFirstRadarPacket = false
